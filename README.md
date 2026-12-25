@@ -108,6 +108,7 @@ This work was done with help from Claude (Anthropic).
 
 LGPL-2.1-or-later, the same as libfprint. See [LICENSE](LICENSE). This covers
 the patches and the scripts. Parts of patch 01 come from python-validity,
-Copyright (c) 2020 uunicorn, under the MIT License.
+Copyright (c) 2020 uunicorn, under the MIT License
+(see [LICENSE.python-validity](LICENSE.python-validity)).
 
 Lenovo's firmware is not included and is under Lenovo's own terms.
