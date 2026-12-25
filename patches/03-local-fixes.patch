@@ -1,0 +1,296 @@
+diff --git a/data/autosuspend.hwdb b/data/autosuspend.hwdb
+index 97174218..9854673b 100644
+--- a/data/autosuspend.hwdb
++++ b/data/autosuspend.hwdb
+@@ -354,6 +354,7 @@ usb:v05BAp000A*
+  ID_PERSIST=0
+ 
+ # Supported by libfprint driver validity
++usb:v138Ap0097*
+ usb:v06CBp009A*
+ usb:v138Ap00AB*
+ usb:v06CBp00CB*
+@@ -503,7 +504,6 @@ usb:v138Ap003F*
+ usb:v138Ap0090*
+ usb:v138Ap0092*
+ usb:v138Ap0094*
+-usb:v138Ap0097*
+ usb:v138Ap009D*
+ usb:v138Ap00A6*
+ usb:v147Ep1002*
+diff --git a/libfprint/drivers/validity/validity.c b/libfprint/drivers/validity/validity.c
+index 1f726389..01a4bf91 100644
+--- a/libfprint/drivers/validity/validity.c
++++ b/libfprint/drivers/validity/validity.c
+@@ -32,10 +32,23 @@
+ 
+ G_DEFINE_TYPE (FpiDeviceValidity, fpi_device_validity, FP_TYPE_DEVICE)
+ 
+-/* 138a:0090, 138a:0097 and 138a:009d have HAL data but are left out:
+- * 0097's 55E sensor (hardware 0x0071/0x000d, type 0x00db) has no capture
+- * support yet, and 0090 and 009d have not been tested with this driver. */
++/* 138a:0097 is enabled locally with the FM209 (type 0x00db) capture patch.
++ * 138a:0090 and 138a:009d have HAL data but are untested, so left out. */
++/* Emulation skips TLS and reports matches without a sensor, so it exists only
++ * in builds made for the test suite (-DVALIDITY_TEST_EMULATION). A normal build
++ * ignores FP_DEVICE_EMULATION. */
++static gboolean
++validity_emulation_enabled (void)
++{
++#ifdef VALIDITY_TEST_EMULATION
++  return g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") == 0;
++#else
++  return FALSE;
++#endif
++}
++
+ static const FpIdEntry id_table[] = {
++  { .vid = 0x138A, .pid = 0x0097, .driver_data = VALIDITY_DEV_97 },
+   { .vid = 0x06CB, .pid = 0x009A, .driver_data = VALIDITY_DEV_9A },
+   { .vid = 0x138A, .pid = 0x00AB, .driver_data = VALIDITY_DEV_AB },
+   { .vid = 0x06CB, .pid = 0x00CB, .driver_data = VALIDITY_DEV_CB },
+@@ -602,7 +615,7 @@ open_load_data (FpiSsm            *ssm,
+ 
+   /* In emulation mode, skip loading external data files —
+    * the emulated device uses in-memory store, not real blobs */
+-  if (g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") == 0)
++  if (validity_emulation_enabled ())
+     {
+       fp_dbg ("Emulation mode — skipping data file loading");
+       fpi_ssm_next_state (ssm);
+@@ -663,7 +676,7 @@ open_send_init_hardcoded (FpiSsm            *ssm,
+   const guint8 *init_data;
+ 
+   /* In emulation mode, skip raw USB blobs */
+-  if (g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") == 0)
++  if (validity_emulation_enabled ())
+     {
+       fp_dbg ("Emulation mode — skipping init_hardcoded");
+       fpi_ssm_jump_to_state (ssm, OPEN_UPLOAD_FWEXT);
+@@ -779,7 +792,7 @@ open_upload_fwext (FpiSsm            *ssm,
+     }
+ 
+   /* In emulation mode, skip upload — no real device */
+-  if (g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") == 0)
++  if (validity_emulation_enabled ())
+     {
+       fp_dbg ("Emulation mode — skipping fwext upload");
+       fpi_ssm_next_state (ssm);
+@@ -811,7 +824,7 @@ open_pair (FpiSsm            *ssm,
+ 
+ 
+   /* In emulation mode, skip pairing */
+-  if (g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") == 0)
++  if (validity_emulation_enabled ())
+     {
+       fp_dbg ("Emulation mode — skipping pairing check");
+       fpi_ssm_next_state (ssm);
+@@ -838,7 +851,7 @@ open_tls_read_flash (FpiSsm            *ssm,
+   FpDevice *dev = FP_DEVICE (self);
+ 
+   /* In emulation mode (tests), skip TLS — no real device to talk to */
+-  if (g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") == 0)
++  if (validity_emulation_enabled ())
+     {
+       fp_dbg ("Emulation mode — skipping TLS flash read");
+       fpi_ssm_jump_to_state (ssm, OPEN_DONE);
+@@ -1328,7 +1341,7 @@ open_clean_slate (FpiSsm            *ssm,
+    * keep their existing behaviour (calibration loop only). */
+   if (self->capture.calibration_iterations != 0 ||
+       !self->sensor.type_info ||
+-      g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") == 0)
++      validity_emulation_enabled ())
+     {
+       fpi_ssm_next_state (ssm);
+       return;
+@@ -1348,7 +1361,7 @@ open_done (FpiSsm            *ssm,
+    * session. Emulation (umockdev) skips pairing and TLS by design and uses
+    * an in-memory print store instead. */
+   if (!self->tls.secure_rx &&
+-      g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") != 0)
++      !validity_emulation_enabled ())
+     {
+       fpi_ssm_mark_failed (ssm,
+                            fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+@@ -1700,7 +1713,7 @@ dev_open (FpDevice *device)
+   validity_capture_state_init (&self->capture);
+ 
+   /* Emulation mode: in-memory print store for virtual sensor */
+-  if (g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") == 0)
++  if (validity_emulation_enabled ())
+     self->emulation_prints = g_ptr_array_new_with_free_func (g_object_unref);
+ 
+   if (!g_usb_device_claim_interface (fpi_device_get_usb_device (device), 0, 0, &error))
+diff --git a/libfprint/drivers/validity/validity_pair.c b/libfprint/drivers/validity/validity_pair.c
+index 7cd6be7f..f727408e 100644
+--- a/libfprint/drivers/validity/validity_pair.c
++++ b/libfprint/drivers/validity/validity_pair.c
+@@ -1370,13 +1370,13 @@ pair_reboot_send (FpiSsm            *ssm,
+ {
+   ValidityPairState *ps = &self->pair_state;
+ 
+-  /* Reboot: 0x05 0x02 0x00, sent over raw USB. python-validity sends it
+-   * with tls.cmd(unhex('050200')), which goes over the TLS session that
+-   * pairing set up earlier. */
++  /* Reboot: 0x05 0x02 0x00, over the TLS session that pairing set up, like
++   * python-validity's tls.cmd(unhex('050200')). Sent in the clear, a
++   * 138a:0097 answered with a TLS alert and did not reboot. */
+   guint8 cmd[] = { VCSFW_CMD_REBOOT, 0x02, 0x00 };
+ 
+   ps->reboot_pending = TRUE;
+-  vcsfw_cmd_send (self, ssm, cmd, sizeof (cmd), NULL);
++  vcsfw_tls_cmd_send (self, ssm, cmd, sizeof (cmd), NULL);
+ }
+ 
+ void
+diff --git a/libfprint/drivers/validity/validity_tls.c b/libfprint/drivers/validity/validity_tls.c
+index 1f0c73ec..87f6a4b7 100644
+--- a/libfprint/drivers/validity/validity_tls.c
++++ b/libfprint/drivers/validity/validity_tls.c
+@@ -976,16 +976,14 @@ handle_ecdh_block (ValidityTlsState *tls,
+ 
+   if (!verify_ok)
+     {
+-      /* Do NOT free ecdh_pubkey here: it is stored below and used for the
+-       * ECDH handshake. Freeing it (then storing the dangling pointer) is a
+-       * use-after-free / double-free.
+-       * python-validity treats this failure as fatal (fwpub.verify raises
+-       * InvalidSignature). It stays non-fatal here until testers confirm
+-       * that no supported sensor's blob fails against its fw_pubkey data
+-       * file. SECURITY: while it is non-fatal, the sensor's ECDH key is not
+-       * authenticated; see the driver notes on the fw_pubkey data files. */
+-      fp_warn ("TLS flash: ECDH blob signature verification failed "
+-               "(non-fatal, continuing)");
++      /* An unsigned or altered key means the sensor is not authenticated, so
++       * refuse it, as python-validity does. The key is not stored in @tls yet:
++       * free it here and return before anything can use it. */
++      EVP_PKEY_free (ecdh_pubkey);
++      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
++                   "TLS flash: the sensor's ECDH key signature is not valid; "
++                   "refusing to use this sensor");
++      return FALSE;
+     }
+ 
+   if (tls->ecdh_q)
+diff --git a/libfprint/fprint-list-udev-hwdb.c b/libfprint/fprint-list-udev-hwdb.c
+index 42f823dd..7c2a8a53 100644
+--- a/libfprint/fprint-list-udev-hwdb.c
++++ b/libfprint/fprint-list-udev-hwdb.c
+@@ -136,7 +136,6 @@ static const FpIdEntry allowlist_id_table[] = {
+   { .vid = 0x138a, .pid = 0x0090 },
+   { .vid = 0x138a, .pid = 0x0092 },
+   { .vid = 0x138a, .pid = 0x0094 },
+-  { .vid = 0x138a, .pid = 0x0097 },
+   { .vid = 0x138a, .pid = 0x009d },
+   { .vid = 0x138a, .pid = 0x00a6 },
+   { .vid = 0x147e, .pid = 0x1002 },
+diff --git a/tests/test-validity.c b/tests/test-validity.c
+index d66fdd9b..a8be8f56 100644
+--- a/tests/test-validity.c
++++ b/tests/test-validity.c
+@@ -4615,6 +4615,96 @@ bn_to_le32 (const BIGNUM *bn, guint8 *out)
+     out[i] = be[TLS_EC_COORD_SIZE - 1 - i];
+ }
+ 
++/* ================================================================
++ * The sensor's ECDH key must carry a valid firmware signature: a good one is
++ * accepted, an altered signature, an altered key or another signer is refused
++ * and leaves no key behind.
++ * ================================================================ */
++static void
++ec_key_coords_le (EVP_PKEY *key, guint8 *x_le, guint8 *y_le)
++{
++  BIGNUM *x = NULL, *y = NULL;
++
++  g_assert_cmpint (EVP_PKEY_get_bn_param (key, "qx", &x), ==, 1);
++  g_assert_cmpint (EVP_PKEY_get_bn_param (key, "qy", &y), ==, 1);
++  bn_to_le32 (x, x_le);
++  bn_to_le32 (y, y_le);
++  BN_free (x);
++  BN_free (y);
++}
++
++static void
++test_flash_parse_ecdh_signature (void)
++{
++  enum { SIG_GOOD, SIG_ALTERED, KEY_ALTERED, SIG_OTHER_SIGNER, N_CASES };
++
++  EVP_PKEY *fw = EVP_EC_gen ("P-256");
++  EVP_PKEY *other = EVP_EC_gen ("P-256");
++  EVP_PKEY *sensor = EVP_EC_gen ("P-256");
++  guint8 fw_x[32], fw_y[32];
++
++  g_assert_true (fw && other && sensor);
++  ec_key_coords_le (fw, fw_x, fw_y);
++
++  for (int c = 0; c < N_CASES; c++)
++    {
++      ValidityTlsState tls;
++      guint8 body[TLS_ECDH_BLOB_SIZE + 4 + 128] = { 0 };
++      guint8 end_marker[4] = { 0xFF, 0xFF, 0x00, 0x00 };
++      size_t sig_len = 128;
++      GError *error = NULL;
++      GByteArray *flash = g_byte_array_new ();
++      EVP_MD_CTX *md = EVP_MD_CTX_new ();
++
++      validity_tls_init (&tls);
++      tls.fw_pubkey_x = fw_x;
++      tls.fw_pubkey_y = fw_y;
++
++      ec_key_coords_le (sensor, body + TLS_ECDH_X_OFFSET,
++                        body + TLS_ECDH_Y_OFFSET);
++      g_assert_cmpint (EVP_DigestSignInit (md, NULL, EVP_sha256 (), NULL,
++                                           c == SIG_OTHER_SIGNER ? other : fw),
++                       ==, 1);
++      g_assert_cmpint (EVP_DigestSign (md, body + TLS_ECDH_BLOB_SIZE + 4,
++                                       &sig_len, body, TLS_ECDH_BLOB_SIZE),
++                       ==, 1);
++      EVP_MD_CTX_free (md);
++      FP_WRITE_UINT32_LE (body + TLS_ECDH_BLOB_SIZE, sig_len);
++
++      if (c == SIG_ALTERED)
++        body[TLS_ECDH_BLOB_SIZE + 4 + sig_len - 1] ^= 1;
++      else if (c == KEY_ALTERED)
++        body[TLS_ECDH_BLOB_SIZE - 1] ^= 1; /* signed, but not a coordinate */
++
++      append_flash_block (flash, TLS_FLASH_BLOCK_ECDH, body, sizeof (body));
++      g_byte_array_append (flash, end_marker, sizeof (end_marker));
++
++      /* The image has no private key, so the parse fails in every case; what
++       * matters is why, and whether the sensor's key was accepted. */
++      g_assert_false (validity_tls_parse_flash (&tls, flash->data, flash->len,
++                                                &error));
++      g_assert_nonnull (error);
++      if (c == SIG_GOOD)
++        {
++          g_assert_nonnull (tls.ecdh_q);
++          g_assert_null (strstr (error->message, "signature is not valid"));
++        }
++      else
++        {
++          g_assert_null (tls.ecdh_q);
++          g_assert_nonnull (strstr (error->message, "signature is not valid"));
++        }
++
++      g_clear_error (&error);
++      g_byte_array_free (flash, TRUE);
++      validity_tls_free (&tls);
++    }
++
++  EVP_PKEY_free (fw);
++  EVP_PKEY_free (other);
++  EVP_PKEY_free (sensor);
++}
++
+ /* ================================================================
+  * The stored private key's public point is checked against Q = d*G
+  *
+@@ -7850,6 +7940,8 @@ main (int argc, char *argv[])
+   /* TLS regression tests */
+   g_test_add_func ("/validity/tls/regression/flash-parse-needs-psk",
+                    test_flash_parse_needs_psk);
++  g_test_add_func ("/validity/tls/flash-parse/ecdh-signature",
++                   test_flash_parse_ecdh_signature);
+   g_test_add_func ("/validity/tls/regression/flash-priv-key-public-point",
+                    test_flash_priv_key_public_point);
+   g_test_add_func ("/validity/tls/regression/flash-cmd-format",

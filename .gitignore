@@ -1,0 +1,11 @@
+libfprint/
+validity-data/
+build/
+firmware/
+*.log
+open-sensor
+finger-test
+pam-check
+__pycache__/
+*.xpfwext
+*.exe

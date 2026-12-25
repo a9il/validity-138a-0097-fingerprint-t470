@@ -1,0 +1,29 @@
+#%PAM-1.0
+# LOCAL-FINGERPRINT: made by stage5-login-screen.sh. Overrides
+# /usr/lib/pam.d/plasmalogin; delete this file to go back to it.
+#
+# A correct password logs in at once. If the password is blank or wrong, the
+# fingerprint reader is offered for a few seconds. Only a correct password or
+# a matching finger gets past the "die" line; failures count for faillock.
+
+auth        required                    pam_shells.so
+auth        requisite                   pam_nologin.so
+auth        requisite                   pam_faillock.so preauth
+auth        [success=2 default=ignore]  pam_unix.so
+auth        [success=1 default=ignore]  pam_fprintd.so max-tries=1 timeout=15
+auth        [default=die]               pam_faillock.so authfail
+auth        optional                    pam_permit.so
+auth        required                    pam_env.so
+auth        required                    pam_faillock.so authsucc
+-auth       optional                    pam_gnome_keyring.so
+-auth       optional                    pam_kwallet5.so
+
+account     include     system-login
+
+password    include     system-login
+-password   optional    pam_gnome_keyring.so    use_authtok
+
+session     optional    pam_keyinit.so          force revoke
+session     include     system-login
+-session    optional    pam_gnome_keyring.so    auto_start
+-session    optional    pam_kwallet5.so         auto_start

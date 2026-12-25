@@ -1,0 +1,236 @@
+From 4349d405045cdeb175b9c4ca6af623bc65301c42 Mon Sep 17 00:00:00 2001
+From: Guibrou <43842946+Guibrou@users.noreply.github.com>
+Date: Thu, 5 Nov 2026 22:38:09 +0100
+Subject: [PATCH] validity: pace fwext chunks and add an erase-only mode
+
+138a:0097 dropped off the bus while receiving the db_write_enable that
+follows a chunk's cleanup, 0.2 ms after the cleanup reply. Pause 50 ms
+between chunks (VALIDITY_FWEXT_CHUNK_DELAY_MS overrides it). The pause
+was present in the upload that succeeded on a T470, together with a
+cold boot and an erased partition, so it is not proven to be the fix.
+
+VALIDITY_FWEXT_ERASE_ONLY=1 makes the upload SSM only erase the fwext
+partition (db_write_enable, 0x3f 02, cleanup, as python-validity's
+erase_flash()), then stops the open; pairing is check-only in that mode.
+It recovers a partition left half-written by interrupted uploads, which
+the chip reports as 0x044f instead of 0xb004.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libfprint/drivers/validity/validity.c       | 19 +++-
+ libfprint/drivers/validity/validity_fwext.c | 97 ++++++++++++++++++++-
+ libfprint/drivers/validity/validity_fwext.h | 11 +++
+ 3 files changed, 124 insertions(+), 3 deletions(-)
+
+diff --git a/libfprint/drivers/validity/validity.c b/libfprint/drivers/validity/validity.c
+index 4f71db6..8ad32e9 100644
+--- a/libfprint/drivers/validity/validity.c
++++ b/libfprint/drivers/validity/validity.c
+@@ -337,6 +337,22 @@ fwext_upload_ssm_done (FpiSsm   *ssm,
+ {
+   FpiDeviceValidity *self = FPI_DEVICE_VALIDITY (dev);
+ 
++  /* Erase-only mode: stop the open here, whatever the outcome, so nothing
++   * else (calibration...) talks to the sensor. */
++  if (validity_fwext_erase_only ())
++    {
++      if (error)
++        fp_warn ("FWEXT: erase-only mode failed: %s", error->message);
++      else
++        fp_info ("FWEXT: erase-only mode done -- partition erased, stopping");
++      fpi_ssm_mark_failed (self->open_ssm,
++                           error ? error :
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++                                                     "Erase-only mode: partition "
++                                                     "erased, open stopped"));
++      return;
++    }
++
+   if (error)
+     {
+       fp_warn ("Firmware extension upload failed: %s", error->message);
+@@ -806,7 +822,8 @@ open_pair (FpiSsm            *ssm,
+    * a sensor that was working moments ago. It must never pair (pairing
+    * erases flash): run the read-only check, and let the pair SSM refuse,
+    * failing the reconnect, if pairing would be needed. */
+-  self->pair_state.check_only = self->in_recovery;
++  self->pair_state.check_only = self->in_recovery ||
++                                validity_fwext_erase_only ();
+   self->open_ssm = ssm;
+   FpiSsm *pair_ssm = validity_pair_ssm_new (dev);
+   fpi_ssm_start (pair_ssm, pair_ssm_done);
+diff --git a/libfprint/drivers/validity/validity_fwext.c b/libfprint/drivers/validity/validity_fwext.c
+index 6f1d7cf..498de35 100644
+--- a/libfprint/drivers/validity/validity_fwext.c
++++ b/libfprint/drivers/validity/validity_fwext.c
+@@ -35,6 +35,7 @@
+ /* ---- Constants ---- */
+ 
+ #define FWEXT_CHUNK_SIZE 0x1000              /* 4 KB per write_flash chunk */
++#define FWEXT_CHUNK_DELAY_MS 50              /* pause between chunks */
+ #define FWEXT_SIGNATURE_SIZE 256             /* RSA signature length */
+ #define FWEXT_HEADER_DELIMITER 0x1A          /* .xpfwext header end marker */
+ 
+@@ -412,6 +413,7 @@ typedef struct
+ {
+   ValidityFwextFile fwext;
+   gsize             write_offset;    /* current offset into payload */
++  guint16           erase_status;    /* erase-only mode: 0x3f status */
+   guint16           vid;
+   guint16           pid;
+ } FwextUploadData;
+@@ -546,6 +548,19 @@ fwext_send_write_chunk (FpiSsm            *ssm,
+   vcsfw_tls_cmd_send (self, ssm, cmd, cmd_len, NULL);
+ }
+ 
++/* Pause between chunks; VALIDITY_FWEXT_CHUNK_DELAY_MS overrides it for
++ * testing. */
++static guint
++fwext_chunk_delay_ms (void)
++{
++  const gchar *env = g_getenv ("VALIDITY_FWEXT_CHUNK_DELAY_MS");
++
++  if (env != NULL)
++    return (guint) g_ascii_strtoull (env, NULL, 10);
++
++  return FWEXT_CHUNK_DELAY_MS;
++}
++
+ static void
+ fwext_recv_cleanup (FpiSsm            *ssm,
+                     FpiDeviceValidity *self)
+@@ -565,8 +580,11 @@ fwext_recv_cleanup (FpiSsm            *ssm,
+     }
+ 
+   if (ud->write_offset < ud->fwext.payload_len)
+-    /* More chunks to write -- loop back to db_write_enable */
+-    fpi_ssm_jump_to_state (ssm, FWEXT_SEND_DB_WRITE_ENABLE);
++    /* More chunks to write -- loop back to db_write_enable. 138a:0097 drops
++     * off the bus when the next db_write_enable follows the cleanup
++     * immediately, so give the chip a pause between chunks. */
++    fpi_ssm_jump_to_state_delayed (ssm, FWEXT_SEND_DB_WRITE_ENABLE,
++                                   fwext_chunk_delay_ms ());
+   else
+     /* All chunks written -- proceed to signature */
+     fpi_ssm_next_state (ssm);
+@@ -624,6 +642,13 @@ validity_fwext_upload_run_state (FpiSsm   *ssm,
+   switch (fpi_ssm_get_cur_state (ssm))
+     {
+     case FWEXT_SEND_WRITE_HW_REG:
++      if (validity_fwext_erase_only ())
++        {
++          fp_info ("FWEXT: erase-only mode -- erasing partition %d, no upload",
++                   FWEXT_PARTITION);
++          fpi_ssm_jump_to_state (ssm, FWEXT_ERASE_SEND_DB_WRITE_ENABLE);
++          break;
++        }
+       {
+         guint8 cmd[10];
+         gsize cmd_len;
+@@ -751,9 +776,77 @@ validity_fwext_upload_run_state (FpiSsm   *ssm,
+       fp_info ("FWEXT: Reboot sent. Device will re-enumerate.");
+       fpi_ssm_mark_completed (ssm);
+       break;
++
++    /* Erase-only mode, as python-validity's erase_flash(): db_write_enable,
++     * 0x3f, then call_cleanups even if the erase failed. */
++    case FWEXT_ERASE_SEND_DB_WRITE_ENABLE:
++      fwext_send_db_write_enable (ssm, self);
++      break;
++
++    case FWEXT_ERASE_RECV_DB_WRITE_ENABLE:
++      if (self->cmd_response_status != VCSFW_STATUS_OK)
++        {
++          fpi_ssm_mark_failed (ssm,
++                               fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                         "db_write_enable failed: "
++                                                         "status=0x%04x",
++                                                         self->cmd_response_status));
++          break;
++        }
++      fpi_ssm_next_state (ssm);
++      break;
++
++    case FWEXT_ERASE_SEND:
++      {
++        guint8 cmd[] = { VCSFW_CMD_ERASE_FLASH, FWEXT_PARTITION };
++        vcsfw_tls_cmd_send (self, ssm, cmd, sizeof (cmd), NULL);
++      }
++      break;
++
++    case FWEXT_ERASE_RECV:
++      {
++        FwextUploadData *ud = fpi_ssm_get_data (ssm);
++
++        ud->erase_status = self->cmd_response_status;
++        fp_info ("FWEXT: erase partition %d: status=0x%04x",
++                 FWEXT_PARTITION, ud->erase_status);
++        fpi_ssm_next_state (ssm);
++      }
++      break;
++
++    case FWEXT_ERASE_SEND_CLEANUP:
++      {
++        guint8 cmd[] = { VCSFW_CMD_CLEANUP };
++        vcsfw_tls_cmd_send (self, ssm, cmd, sizeof (cmd), NULL);
++      }
++      break;
++
++    case FWEXT_ERASE_RECV_CLEANUP:
++      {
++        FwextUploadData *ud = fpi_ssm_get_data (ssm);
++
++        fp_info ("FWEXT: erase cleanup: status=0x%04x",
++                 self->cmd_response_status);
++        if (ud->erase_status != VCSFW_STATUS_OK)
++          {
++            fpi_ssm_mark_failed (ssm,
++                                 fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                           "Erase failed: status=0x%04x",
++                                                           ud->erase_status));
++            break;
++          }
++        fpi_ssm_mark_completed (ssm);
++      }
++      break;
+     }
+ }
+ 
++gboolean
++validity_fwext_erase_only (void)
++{
++  return g_strcmp0 (g_getenv ("VALIDITY_FWEXT_ERASE_ONLY"), "1") == 0;
++}
++
+ /* ---- SSM factory ---- */
+ 
+ FpiSsm *
+diff --git a/libfprint/drivers/validity/validity_fwext.h b/libfprint/drivers/validity/validity_fwext.h
+index e8583a3..14125e6 100644
+--- a/libfprint/drivers/validity/validity_fwext.h
++++ b/libfprint/drivers/validity/validity_fwext.h
+@@ -79,6 +79,13 @@ typedef enum {
+   FWEXT_RECV_VERIFY,
+   FWEXT_SEND_REBOOT,
+   FWEXT_RECV_REBOOT,
++  /* Erase-only mode (VALIDITY_FWEXT_ERASE_ONLY=1) */
++  FWEXT_ERASE_SEND_DB_WRITE_ENABLE,
++  FWEXT_ERASE_RECV_DB_WRITE_ENABLE,
++  FWEXT_ERASE_SEND,
++  FWEXT_ERASE_RECV,
++  FWEXT_ERASE_SEND_CLEANUP,
++  FWEXT_ERASE_RECV_CLEANUP,
+   FWEXT_NUM_STATES,
+ } ValidityFwextSsmState;
+ 
+@@ -147,3 +154,7 @@ void     validity_fwext_upload_run_state (FpiSsm   *ssm,
+ /* Create the fwext upload SSM with data attached.
+  * Caller starts it via fpi_ssm_start(). */
+ FpiSsm  *validity_fwext_upload_ssm_new (FpDevice *dev);
++
++/* TRUE when VALIDITY_FWEXT_ERASE_ONLY=1: the upload SSM only erases the
++ * fwext partition, and the open stops right after. */
++gboolean validity_fwext_erase_only (void);
+-- 
+2.98.0
+
